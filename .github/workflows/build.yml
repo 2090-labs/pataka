@@ -1,0 +1,124 @@
+# Builds everything a release holds and tests it on real x86 with KVM. A tag v* also makes a draft
+# release from exactly these files. macOS runners offer no virtualization, so the Mac program is only
+# built here; it is tested on a Mac before the draft is published.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - name: Fetch the kernel and tools, and their sources
+        run: |
+          python3 linux/fetch_tools.py aarch64 & a=$!
+          python3 linux/fetch_tools.py x86_64 > /dev/null & b=$!
+          wait $a; wait $b
+          python3 linux/fetch_sources.py sources
+      - name: Pack the guests
+        run: |
+          mkdir out
+          for arch in aarch64 x86_64; do
+            linux/build_initramfs.sh $arch
+            mkdir pack; cp NOTICE pack/; cp -r sources/licences pack/; cp linux/packages-$arch.tsv pack/PACKAGES.tsv
+            if [ $arch = aarch64 ]; then cp linux/Image pack/; cp linux/initramfs_tools.cpio pack/initramfs.cpio
+            else cp linux/bzImage pack/; cp linux/initramfs_tools_x86_64.cpio pack/initramfs.cpio; fi
+            tar -C pack --owner=0 --group=0 -cf - . | gzip -9 > out/pataka-guest-$arch.tar.gz
+            rm -r pack
+          done
+          tar --owner=0 --group=0 -cf out/pataka-guest-sources.tar sources
+          ls -la out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: guest, path: out/, compression-level: 0, if-no-files-found: error }
+
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          mkdir out pack; cp target/aarch64-apple-darwin/release/pataka LICENSE NOTICE pack/
+          codesign -f -s - --entitlements entitlements.plist pack/pataka
+          pack/pataka --version
+          COPYFILE_DISABLE=1 tar -C pack -czf out/pataka-aarch64-apple-darwin.tar.gz pataka LICENSE NOTICE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: mac, path: out/, compression-level: 0, if-no-files-found: error }
+
+  linux:
+    needs: guest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-feature=+crt-static -C link-self-contained=yes
+      PATAKA_TURN_TIMEOUT: 120
+      PATAKA_TEST_SLOW: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: guest, path: dist }
+      - name: Build
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          mkdir out pack; cp target/x86_64-unknown-linux-musl/release/pataka LICENSE NOTICE pack/
+          tar -C pack --owner=0 --group=0 -czf out/pataka-x86_64-unknown-linux-musl.tar.gz pataka LICENSE NOTICE
+          cp out/* dist/
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+      - name: Allow KVM
+        run: |
+          lscpu | grep -E 'Model name|Virtualization'
+          ls -l /dev/kvm
+          sudo chmod 666 /dev/kvm
+      - name: Unit tests
+        run: cargo test --release --locked --target x86_64-unknown-linux-musl
+      - name: Install with install.sh
+        run: PATAKA_BASE_URL=file://$PWD/dist ./install.sh
+      - name: Suites
+        run: |
+          mkdir logs; bad=0
+          one() {
+            if timeout 900 python3 -u bench/check_$1.py ~/.local/bin/pataka ~/.local/share/pataka/snap > logs/$1.log 2>&1
+            then echo "$1: $(tail -n 1 logs/$1.log)"; else echo "$1 FAILED"; touch logs/failed; fi
+          }
+          for s in state isolation worlds fs serve build; do one $s & done; wait
+          [ ! -e logs/failed ] || { tail -n 40 logs/*.log; exit 1; }
+      - name: Crash stress
+        run: |
+          for k in 1 2 3 4; do timeout 600 python3 -u bench/stress_crash.py ~/.local/bin/pataka ~/.local/share/pataka/snap 200 $k > s$k.log 2>&1 & done; wait
+          cat s?.log; [ "$(grep -c '^0 bad' s?.log | grep -c ':1')" = 4 ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: linux, path: out/, compression-level: 0, if-no-files-found: error }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [guest, mac, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: dist, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [ "$TAG" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" ]
+          (cd dist && sha256sum *.tar.gz *.tar > SHA256SUMS && cat SHA256SUMS)
+          awk -v t="## ${TAG#v}" '$0 == t { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          gh release create "$TAG" --draft --prerelease --title "Pataka ${TAG#v}" --notes-file notes.md dist/*

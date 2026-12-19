@@ -1,0 +1,21 @@
+Pataka
+Copyright 2026 Abhishek DG
+Licensed under FSL-1.1-ALv2; see LICENSE.
+
+The guest
+---------
+The release files pataka-guest-aarch64.tar.gz and pataka-guest-x86_64.tar.gz hold a small Linux
+system: the Linux kernel and packages built by Alpine Linux (https://alpinelinux.org), not changed,
+and Pataka's own /init. Those packages are separate works under their own licences, among them the
+GNU GPL 2 (Linux, BusyBox, Git) and GPL 3 (bc, gawk, readline). Pataka's licence does not cover them
+and takes away none of the rights their licences give you.
+
+PACKAGES.tsv, in the same archive, lists every package with its version, licence and homepage.
+Their source code is in pataka-guest-sources.tar, next to the guest in the same release: for each
+package the original source archives, their licence texts inside, and Alpine's build recipe and
+patches. linux/fetch_sources.py gathers it.
+
+The program
+-----------
+The pataka program contains the Rust standard library (MIT or Apache-2.0, https://rust-lang.org) and,
+on Linux, musl (MIT, https://musl.libc.org). It uses no other libraries.
