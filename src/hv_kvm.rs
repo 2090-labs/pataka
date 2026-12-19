@@ -108,7 +108,7 @@ struct KvmIrqLevel {
 }
 
 extern "C" {
-    fn open(path: *const u8, oflag: i32) -> i32;
+    fn open(path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn ioctl(fd: i32, req: usize, ...) -> i32;
     fn mmap(
@@ -157,7 +157,7 @@ pub struct Vm {
 impl Vm {
     pub fn create() -> Result<Self, String> {
         install_signal();
-        let kvm_fd = unsafe { open(b"/dev/kvm\0".as_ptr(), O_RDWR) };
+        let kvm_fd = unsafe { open(c"/dev/kvm".as_ptr(), O_RDWR) };
         if kvm_fd < 0 {
             return Err(last_err("open /dev/kvm"));
         }
