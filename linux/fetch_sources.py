@@ -5,10 +5,11 @@ Reads linux/packages-*.tsv (from fetch_tools.py). For each package: Alpine's bui
 patches at the commit it was built from, and the original source archives, each checked against
 the recipe's sha512. Their licence texts are also copied to <out_dir>/licences, for the guest's
 archive."""
-import concurrent.futures, csv, glob, hashlib, io, os, re, sys, tarfile, time, urllib.parse, urllib.request
+import concurrent.futures, csv, glob, hashlib, io, os, re, subprocess, sys, tarfile, tempfile, time
+import urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/archive/{c}/aports-{c}.tar.gz?path={p}"
+APORTS = "https://github.com/alpinelinux/aports.git"  # Alpine's own mirror of its recipes
 DISTFILES = "https://distfiles.alpinelinux.org/distfiles"
 
 
@@ -23,10 +24,10 @@ def fetch(url, tries=4):
             time.sleep(3 * (n + 1))
 
 
-def package(out, release, source, commit, version):
+def package(out, recipes, release, source, commit, version):
     folder = os.path.join(out, f"{source.split('/')[1]}-{version}")
     os.makedirs(folder, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(fetch(APORTS.format(c=commit, p=urllib.parse.quote(source))))) as tf:
+    with tarfile.open(fileobj=io.BytesIO(recipes[commit, source])) as tf:
         for m in tf.getmembers():
             if m.isfile():
                 with open(os.path.join(folder, os.path.basename(m.name)), "wb") as f:
@@ -79,8 +80,15 @@ def main():
         for row in csv.DictReader(open(tsv), delimiter="\t"):
             todo.add((row["source"], row["aports commit"], row["version"]))
     only = os.environ.get("ONLY", "").split()
+    todo = sorted(t for t in todo if not only or t[0] in only)
+    with tempfile.TemporaryDirectory() as repo:
+        git = lambda *a: subprocess.run(["git", "-C", repo, *a], check=True, stdout=subprocess.PIPE).stdout
+        git("init", "-q")
+        git("remote", "add", "origin", APORTS)
+        git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", *sorted({t[1] for t in todo}))
+        recipes = {(commit, source): git("archive", commit, source) for source, commit, _ in todo}
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        for done in pool.map(lambda t: package(out, release, *t), sorted(t for t in todo if not only or t[0] in only)):
+        for done in pool.map(lambda t: package(out, recipes, release, *t), todo):
             print(done, flush=True)
     licences(out)
 
